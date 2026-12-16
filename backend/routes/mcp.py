@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -21,6 +21,7 @@ from backend.routes.api import create_invoice
 router = APIRouter(tags=["ltp-mcp"])
 PROTOCOLS = ("2025-06-18", "2025-03-26")
 TTL = 900
+HOMELAB_TTL = 90 * 24 * 60 * 60
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
@@ -48,6 +49,8 @@ async def connect(user: models.User = Depends(require_session)):
         '<!doctype html><title>LTP MCP</title><h1>Connect a local LTP MCP client</h1>'
         '<p>Only enter this short-lived token into your trusted MCP client. Do not paste it into chat.</p>'
         '<form method="post" action="/api/mcp/token"><button type="submit">Generate a 15-minute token</button></form>',
+        + ('<form method="post" action="/api/mcp/homelab-token"><button type="submit">Generate a 90-day read-only HomeLab token</button></form>'
+           if os.getenv("LTP_MCP_HOMELAB_ENABLED") == "1" else ""),
         headers=NO_STORE,
     )
 
@@ -67,6 +70,58 @@ async def mint(request: Request, user: models.User = Depends(require_session)):
     return JSONResponse({"token":value,"expires_in":TTL}, headers=NO_STORE)
 
 
+def homelab_config():
+    if os.getenv("LTP_MCP_HOMELAB_ENABLED") != "1":
+        raise HTTPException(404)
+    origin = os.getenv("LTP_MCP_APP_ORIGIN", "")
+    try:
+        if (not origin.startswith("https://") or "/" in origin[8:] or
+                "?" in origin or "#" in origin or "@" in origin):
+            raise ValueError
+        raw = os.environ["LTP_MCP_HOMELAB_KEY"]
+        if raw == os.environ.get("LTP_MCP_TOKEN_KEY"):
+            raise ValueError
+        return Fernet(raw.encode()), origin + "/mcp"
+    except (KeyError, ValueError):
+        raise HTTPException(503, "HomeLab MCP is not configured")
+
+
+@router.post("/api/mcp/homelab-token")
+async def mint_homelab(request: Request, user: models.User = Depends(require_session)):
+    _, allowed = config()
+    if not permitted(user, allowed):
+        raise HTTPException(403)
+    key, audience = homelab_config()
+    if request.headers.get("origin") != os.getenv("LTP_MCP_APP_ORIGIN"):
+        raise HTTPException(403, "Use the configured LTP app origin")
+    grant_id = uuid4().hex
+    claims = {"purpose": "ltp-homelab-mcp-read-v1", "aud": audience,
+              "uid": user.id, "email": user.email.lower(), "grant": grant_id}
+    bearer = "ltph1." + key.encrypt(json.dumps(claims).encode()).decode()
+    return JSONResponse({"token": bearer, "grant_id": grant_id,
+                         "expires_in": HOMELAB_TTL, "scope": "read-only"}, headers=NO_STORE)
+
+
+async def homelab_actor(token, db, allowed, deny):
+    key, audience = homelab_config()
+    try:
+        claims = json.loads(key.decrypt(token.encode(), ttl=HOMELAB_TTL))
+        if (claims["purpose"] != "ltp-homelab-mcp-read-v1" or
+                claims["aud"] != audience):
+            raise deny
+        grant = claims["grant"]
+        revoked = {v.strip() for v in os.getenv("LTP_MCP_HOMELAB_REVOKED_IDS", "").split(",")}
+        if grant in revoked:
+            raise deny
+        user_id, email = claims["uid"], claims["email"]
+    except (InvalidToken, ValueError, KeyError, TypeError):
+        raise deny
+    user = await db.get(models.User, user_id)
+    if not user or not permitted(user, allowed) or user.email.lower() != email:
+        raise deny
+    return user, False
+
+
 def utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
@@ -78,6 +133,8 @@ async def actor(request, db):
     deny = HTTPException(401, "A current LTP MCP token is required", headers={"WWW-Authenticate":"Bearer"})
     if scheme.lower() != "bearer" or not token or len(token) > 2048:
         raise deny
+    if token.startswith("ltph1."):
+        return await homelab_actor(token[6:], db, allowed, deny)
     try:
         claims = json.loads(key.decrypt(token.encode(), ttl=TTL))
         if claims["purpose"] != "ltp-mcp-v1":
