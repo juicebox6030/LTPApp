@@ -52,3 +52,72 @@ def test_invoice_payload_cannot_add_equipment_or_sent_state():
     assert sum(x["adjustedPrice"] * x["qty"] for x in items) == 687.50
     with pytest.raises(mcp.ValidationError):
         mcp.Draft(contact_id=1,title="Lighting",request_id=uuid4(),lines=args.lines,status="sent")
+
+
+def test_homelab_grant_lifecycle(client, monkeypatch):
+    from cryptography.fernet import Fernet
+    import json
+    import time
+
+    origin = "https://ltp.example.com"
+    user = SimpleNamespace(id=17, email="admin@example.com", role="admin")
+    async def current_user():
+        return user
+    class Database:
+        async def get(self, model, value):
+            assert model is mcp.models.User and value == user.id
+            return user
+    client.app.dependency_overrides[mcp.require_session] = current_user
+    client.app.dependency_overrides[mcp.get_db] = Database
+    cookie_key = Fernet.generate_key().decode()
+    key = Fernet.generate_key()
+    for name, value in {
+        "LTP_MCP_ENABLED": "1",
+        "LTP_MCP_ALLOWED_EMAILS": user.email,
+        "LTP_MCP_APP_ORIGIN": origin,
+        "LTP_MCP_TOKEN_KEY": cookie_key,
+        "LTP_MCP_HOMELAB_KEY": key.decode(),
+        "LTP_MCP_DRAFT_WRITES": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("LTP_MCP_HOMELAB_ENABLED", raising=False)
+    enrollment = "/api/mcp/homelab-token"
+    assert client.post(enrollment, headers={"Origin": origin}).status_code == 404
+    monkeypatch.setenv("LTP_MCP_HOMELAB_ENABLED", "1")
+    assert client.post(enrollment, headers={"Origin": "https://else.example"}).status_code == 403
+    response = client.post(enrollment, headers={"Origin": origin})
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    grant = response.json()
+    assert grant["scope"] == "read-only"
+    assert "Set-Cookie" not in response.headers
+    headers = {"Authorization": "Bearer " + grant["token"]}
+
+    assert call(client, "tools/list").status_code == 401
+    assert call(client, "tools/list", headers=headers).status_code == 200
+    names = {t["name"] for t in call(client, "tools/list", headers=headers).json()["result"]["tools"]}
+    assert names == {"ltp_identity", "ltp_find_contact", "ltp_find_labor_service"}
+    rejected = call(client, "tools/call", {"name": "ltp_save_labor_invoice_draft"}, headers=headers)
+    assert rejected.json()["result"]["isError"]
+
+    monkeypatch.setenv("LTP_MCP_HOMELAB_REVOKED_IDS", grant["grant_id"])
+    assert call(client, "tools/list", headers=headers).status_code == 401
+    monkeypatch.delenv("LTP_MCP_HOMELAB_REVOKED_IDS")
+    user.role = "staff"
+    assert call(client, "tools/list", headers=headers).status_code == 401
+    assert client.post(enrollment, headers={"Origin": origin}).status_code == 403
+    user.role = "admin"
+    monkeypatch.setenv("LTP_MCP_ALLOWED_EMAILS", "different@example.com")
+    assert call(client, "tools/list", headers=headers).status_code == 401
+    monkeypatch.setenv("LTP_MCP_ALLOWED_EMAILS", user.email)
+    monkeypatch.setenv("LTP_MCP_APP_ORIGIN", "https://another.example.com")
+    assert call(client, "tools/list", headers=headers).status_code == 401
+    monkeypatch.setenv("LTP_MCP_APP_ORIGIN", origin)
+
+    cipher = Fernet(key)
+    claims = cipher.decrypt(grant["token"].split(".", 1)[1].encode())
+    assert json.loads(claims)["aud"] == origin + "/mcp"
+    expired = "ltph1." + cipher.encrypt_at_time(
+        claims, int(time.time()) - mcp.HOMELAB_TTL - 60
+    ).decode()
+    assert call(client, "tools/list", headers={"Authorization": "Bearer " + expired}).status_code == 401
