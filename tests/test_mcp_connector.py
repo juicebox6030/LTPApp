@@ -44,6 +44,7 @@ from backend import models  # noqa: E402
 from backend.auth_deps import hash_session_token  # noqa: E402
 
 CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+CODEX_CALLBACK = "http://127.0.0.1:17654/callback"
 
 ADMIN_TOK = "mcp-admin-session-token-" + "a" * 20
 MEMBER_TOK = "mcp-member-session-token-" + "m" * 20
@@ -166,6 +167,7 @@ def client(monkeypatch):
     from backend import rate_limit
     monkeypatch.setattr(rate_limit, "_state", rate_limit._RateLimitState())
     monkeypatch.setenv("LTP_MCP_ENABLED", "1")
+    monkeypatch.delenv("LTP_MCP_REDIRECT_URIS", raising=False)
     c = _setup()
     c.cookies.clear()
     yield c
@@ -253,6 +255,7 @@ def test_discovery_metadata(client):
     assert pr["resource"] == o + "/mcp" and pr["authorization_servers"] == [o]
     asm = client.get("/.well-known/oauth-authorization-server").json()
     assert asm["issuer"] == o
+    assert asm["authorization_response_iss_parameter_supported"] is True
     assert asm["token_endpoint"] == o + "/oauth/token"
     assert asm["code_challenge_methods_supported"] == ["S256"]
     assert asm["token_endpoint_auth_methods_supported"] == ["none"]
@@ -277,6 +280,58 @@ def test_registration_refuses_foreign_redirect(client):
     assert r.status_code == 400
 
 
+@pytest.mark.parametrize("uri", [
+    "http://127.0.0.1:17655/callback",
+    "http://localhost:17654/callback",
+    CODEX_CALLBACK + "/other",
+    CODEX_CALLBACK + "?other=1",
+])
+def test_codex_rejects_mismatched_callbacks(client, uri):
+    registration = client.post("/oauth/register", json={"redirect_uris": [CODEX_CALLBACK, uri]})
+    assert registration.status_code == 400
+    assert registration.json()["error"] == "invalid_redirect_uri"
+
+    registration = client.post("/oauth/register", json={"redirect_uris": [CODEX_CALLBACK]})
+    assert registration.status_code == 201
+    _, challenge = _pkce()
+    params = {**_authz_params(registration.json()["client_id"], challenge), "redirect_uri": uri}
+    response = client.get("/oauth/authorize", params=params, follow_redirects=False)
+    assert response.status_code == 400
+    assert "location" not in response.headers
+
+
+def test_codex_approves_and_exchanges_code_for_exact_callback(client):
+    registration = client.post("/oauth/register", json={
+        "client_name": "Codex", "redirect_uris": [CODEX_CALLBACK], "token_endpoint_auth_method": "none",
+    })
+    assert registration.status_code == 201
+    assert registration.json()["redirect_uris"] == [CODEX_CALLBACK]
+    client_id = registration.json()["client_id"]
+    verifier, challenge = _pkce()
+    params = {**_authz_params(client_id, challenge), "redirect_uri": CODEX_CALLBACK}
+    client.cookies.set("ltp_session", ADMIN_TOK)
+    page = client.get("/oauth/authorize", params=params)
+    assert page.status_code == 200
+    assert "form-action 'self' http://127.0.0.1:17654" in page.headers["content-security-policy"]
+    nonce = page.text.split('name="consent_nonce" value="')[1].split('"')[0]
+    approved = client.post("/oauth/authorize", data={**params, "consent_nonce": nonce, "decision": "approve"},
+                           follow_redirects=False)
+    assert approved.status_code == 302
+    callback, query = approved.headers["location"].split("?", 1)
+    assert callback == CODEX_CALLBACK
+    returned = parse_qs(query)
+    assert returned["iss"] == [_origin()]
+    assert returned["state"] == [params["state"]]
+
+    token_params = {"grant_type": "authorization_code", "code": returned["code"][0],
+                    "client_id": client_id, "code_verifier": verifier}
+    wrong = client.post("/oauth/token", data={**token_params, "redirect_uri": CALLBACK})
+    assert wrong.status_code == 400 and wrong.json()["error"] == "invalid_grant"
+    token = client.post("/oauth/token", data={**token_params, "redirect_uri": CODEX_CALLBACK})
+    assert token.status_code == 200
+    assert token.json()["scope"] == "ltp.read"
+
+
 def test_consent_requires_signin_then_admin(client):
     client_id = _register(client)
     _, challenge = _pkce()
@@ -296,7 +351,8 @@ def test_consent_requires_signin_then_admin(client):
     assert r.status_code == 200
     csp = r.headers["content-security-policy"]
     assert "form-action 'self' https://claude.ai" in csp and "script-src" not in csp
-    assert "Connect Claude to LTPApp?" in r.text
+    assert "Connect to LTPApp?" in r.text
+    assert "<strong>Claude</strong> is asking to connect" in r.text
 
 
 def test_consent_rejects_unknown_redirect_without_bouncing(client):
@@ -314,7 +370,8 @@ def test_consent_requires_pkce(client):
     params = {**_authz_params(client_id, "x"), "code_challenge_method": "plain"}
     r = client.get("/oauth/authorize", params=params, follow_redirects=False)
     assert r.status_code == 302
-    assert parse_qs(urlparse(r.headers["location"]).query)["error"] == ["invalid_request"]
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    assert q["error"] == ["invalid_request"] and q["iss"] == [_origin()]
 
 
 def test_deny_and_nonce(client):
@@ -323,6 +380,7 @@ def test_deny_and_nonce(client):
     r = _consent(client, client_id, challenge, decision="deny")
     q = parse_qs(urlparse(r.headers["location"]).query)
     assert q["error"] == ["access_denied"] and q["state"] == ["st-123"]
+    assert q["iss"] == [_origin()]
 
     params = _authz_params(client_id, challenge)
     r = client.post("/oauth/authorize", data={**params, "consent_nonce": "forged", "decision": "approve"},

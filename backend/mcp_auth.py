@@ -1,4 +1,4 @@
-"""OAuth 2.1 authorization server for the Claude connector.
+"""OAuth 2.1 authorization server for the LTPApp MCP connector.
 
 claude.ai adds LTPApp as a custom connector at <origin>/mcp. The MCP
 authorization spec has it discover this server, register itself, send the
@@ -23,9 +23,9 @@ Security posture
 - Sign-in IS the app's Google sign-in: the consent page requires a live
   `ltp_session` belonging to an ADMIN. Allowlists (LTP_ALLOWED_DOMAIN /
   LTP_ALLOWED_EMAILS) apply unchanged because they gate that sign-in.
-- Redirect targets are locked to LTP_MCP_REDIRECT_URIS (default: claude.ai's
-  connector callback). Registration with any other redirect URI is refused, so
-  a code can only ever be delivered to claude.ai.
+- Redirect targets must exactly match the allowlist. The defaults cover Claude
+  and the fixed HomeLab Codex loopback callback. Authorization redirects carry
+  the issuer so the client can bind the response to this server (RFC 9207).
 - Public clients only: PKCE S256 is mandatory; there are no client secrets.
 - Tokens are random, prefixed, and stored only as SHA-256 (like sessions).
   Access tokens live an hour; refresh tokens rotate on every use and a replayed
@@ -65,11 +65,11 @@ REFRESH_TTL = timedelta(days=30)
 # not one per tool call) — same throttle idea as sessions.last_used_at.
 _LAST_USED_THROTTLE = timedelta(minutes=15)
 
-# claude.ai's connector OAuth callback. Override with LTP_MCP_REDIRECT_URIS
-# (comma-separated, exact match) if Anthropic ever moves it.
+# Override with LTP_MCP_REDIRECT_URIS (comma-separated, exact match).
 DEFAULT_REDIRECT_URIS = (
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
+    "http://127.0.0.1:17654/callback",
 )
 
 _CONSENT_SESSION_KEY = "ltp_mcp_consent"
@@ -230,6 +230,7 @@ async def authorization_server_metadata(request: Request):
     o = origin(request)
     return JSONResponse({
         "issuer": o,
+        "authorization_response_iss_parameter_supported": True,
         "authorization_endpoint": o + "/oauth/authorize",
         "token_endpoint": o + "/oauth/token",
         "registration_endpoint": o + "/oauth/register",
@@ -284,7 +285,7 @@ async def register_client(request: Request, db: AsyncSession = Depends(get_db)):
     bad = [u for u in uris if u not in allowed]
     if bad:
         return _oauth_error("invalid_redirect_uri",
-                            "This server only issues codes to the Claude connector callback.")
+                            "Every redirect URI must match a configured connector callback.")
     method = data.get("token_endpoint_auth_method", "none")
     if method not in ("none", None):
         return _oauth_error("invalid_client_metadata", "Only public clients (auth method 'none') are supported.")
@@ -309,8 +310,7 @@ def _page(title: str, body_html: str, status: int = 200, form_targets: list[str]
     """Minimal self-contained page. Sets its own CSP (SecurityHeadersMiddleware
     respects a route's own header): no scripts at all, and form-action widened
     to the allowed redirect origins — Chrome applies form-action to the redirect
-    that follows the Approve POST, so without them the hand-back to claude.ai
-    would be blocked."""
+    that follows the Approve POST, so the callback origin must be included."""
     targets = " ".join(sorted({f"{urlparse(u).scheme}://{urlparse(u).netloc}"
                                for u in (form_targets or [])}))
     csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "
@@ -345,6 +345,16 @@ _AUTHZ_FIELDS = ("response_type", "client_id", "redirect_uri", "code_challenge",
                  "code_challenge_method", "state", "scope", "resource")
 
 
+def _authorization_redirect(request: Request, p: dict, **params: str) -> RedirectResponse:
+    """Send an authorization response to an already validated redirect URI."""
+    params["iss"] = origin(request)
+    if p.get("state"):
+        params["state"] = p["state"]
+    redirect_uri = p["redirect_uri"]
+    sep = "&" if "?" in redirect_uri else "?"
+    return RedirectResponse(redirect_uri + sep + urlencode(params), status_code=302)
+
+
 async def _validate_authz(db: AsyncSession, request: Request, p: dict):
     """Returns (client, error_response). The client_id / redirect_uri pair is
     checked FIRST and failures there render a page instead of redirecting —
@@ -359,15 +369,11 @@ async def _validate_authz(db: AsyncSession, request: Request, p: dict):
             or redirect_uri not in allowed_redirect_uris()):
         return None, _page("Connection not recognized",
                            "<h1>Connection not recognized</h1><p>This sign-in link isn't from a "
-                           "connector LTPApp knows. Start again from Claude's connector settings.</p>",
+                           "connector LTPApp knows. Start again from your MCP client.</p>",
                            status=400)
 
     def bounce(error: str, desc: str):
-        q = {"error": error, "error_description": desc}
-        if p.get("state"):
-            q["state"] = p["state"]
-        return RedirectResponse(redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(q),
-                                status_code=302)
+        return _authorization_redirect(request, p, error=error, error_description=desc)
 
     if p.get("response_type") != "code":
         return client, bounce("unsupported_response_type", "Only response_type=code is supported.")
@@ -397,7 +403,7 @@ async def authorize_page(request: Request, db: AsyncSession = Depends(get_db)):
         return RedirectResponse("/auth/login?" + urlencode({"next": here}), status_code=302)
     if user.role != "admin":
         return _page("Admin required",
-                     "<h1>Admin required</h1><p>Only an LTPApp admin can connect Claude. "
+                     "<h1>Admin required</h1><p>Only an LTPApp admin can approve a connection. "
                      f"You're signed in as {html.escape(user.email)}.</p>", status=403)
 
     nonce = secrets.token_urlsafe(24)
@@ -406,7 +412,7 @@ async def authorize_page(request: Request, db: AsyncSession = Depends(get_db)):
         f'<input type="hidden" name="{k}" value="{html.escape(p[k])}">' for k in _AUTHZ_FIELDS if p[k]
     )
     body = f"""
-<h1>Connect Claude to LTPApp?</h1>
+<h1>Connect to LTPApp?</h1>
 <p><strong>{html.escape(client.client_name or "Claude")}</strong> is asking to connect,
 signed in as <strong>{html.escape(user.email)}</strong>.</p>
 <p>It will be able to read:</p>
@@ -415,7 +421,7 @@ signed in as <strong>{html.escape(user.email)}</strong>.</p>
   <li>The crew schedule and crew requests</li>
 </ul>
 <p>Edits are off until you turn on <strong>Allow edits</strong> for this connection in
-Settings &rarr; Claude Connector. With it on, Claude can add projects, clients, crew and
+Settings &rarr; Claude Connector. With it on, the connector can add projects, clients, crew and
 companies, edit schedules and book crew without emailing them, and draft quotes and
 invoices, all through the app's own save checks and logged "via Claude" in the history.
 It can never send a quote, invoice or crew email, push to QuickBooks, or delete anything.</p>
@@ -431,7 +437,7 @@ You can disconnect it any time in Settings &rarr; Claude Connector.</p>
 </form>
 <p class="muted">Approving sends you back to {html.escape(urlparse(p["redirect_uri"]).netloc)}.</p>
 """
-    return _page("Connect Claude to LTPApp", body, form_targets=[p["redirect_uri"]])
+    return _page("Connect to LTPApp", body, form_targets=[p["redirect_uri"]])
 
 
 @oauth_router.post("/authorize")
@@ -449,30 +455,22 @@ async def authorize_decision(request: Request, db: AsyncSession = Depends(get_db
     supplied = str(form.get("consent_nonce", ""))
     if not expected or not secrets.compare_digest(expected, supplied):
         return _page("Please try again",
-                     "<h1>That approval expired</h1><p>Start the connection again from Claude.</p>",
+                     "<h1>That approval expired</h1><p>Start the connection again from your MCP client.</p>",
                      status=400)
     user = await get_optional_user(request, db)
     if user is None or user.role != "admin":
         return _page("Admin required", "<h1>Admin required</h1><p>Sign in as an LTPApp admin.</p>",
                      status=403)
 
-    redirect_uri = p["redirect_uri"]
-    sep = "&" if "?" in redirect_uri else "?"
     if str(form.get("decision", "")) != "approve":
-        q = {"error": "access_denied", "error_description": "The request was denied."}
-        if p.get("state"):
-            q["state"] = p["state"]
-        return RedirectResponse(redirect_uri + sep + urlencode(q), status_code=302)
+        return _authorization_redirect(request, p, error="access_denied", error_description="The request was denied.")
 
     code = _new_token("ltpk_")
     db.add(models.McpToken(token_hash=hash_token(code), kind="code", user_id=user.id,
-                           client_id=client.client_id, redirect_uri=redirect_uri,
+                           client_id=client.client_id, redirect_uri=p["redirect_uri"],
                            code_challenge=p["code_challenge"], expires_at=_now() + CODE_TTL))
     await db.flush()
-    q = {"code": code}
-    if p.get("state"):
-        q["state"] = p["state"]
-    return RedirectResponse(redirect_uri + sep + urlencode(q), status_code=302)
+    return _authorization_redirect(request, p, code=code)
 
 
 @oauth_router.post("/token")
