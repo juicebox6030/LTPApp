@@ -22,6 +22,7 @@ from backend.routes.api import stream_router as livesync_stream_router
 from backend.routes.auth import router as auth_router
 from backend.routes.pdf import api_pdf_router, public_pdf_router
 from backend.routes.view import view_router
+from backend.routes.mcp import router as mcp_router
 from backend.routes.crew import crew_public_router, crew_admin_router
 from backend.routes.crew_portal import crew_portal_router, crew_portal_admin_router
 from backend.routes.email import email_router
@@ -649,6 +650,7 @@ app.include_router(view_router)
 # is session-gated under /api/crew-requests/* — the producer's send/withdraw/
 # list. Both sit under /api/ so the static catch-all's api/ early-return covers
 # unmatched sub-paths. See backend/routes/crew.py.
+app.include_router(mcp_router)
 app.include_router(crew_public_router)
 app.include_router(crew_admin_router)
 # Crew portal: the crew member's OWN sign-in (email + password, a separate
