@@ -11,3 +11,39 @@ This private-client MCP endpoint is disabled by default. It uses the existing Go
 5. The request marker is stored in the invoice's internal notes, not the client-facing terms. While that marker remains intact, transaction locking prevents concurrent duplicates and prevents replaying a key after that invoice has left draft. Do not delete or edit the marker while retrying; if it was removed, check for a duplicate manually before another call. This is not a general idempotency ledger.
 
 This implementation is a manual bearer connector for a compatible local/mesh MCP runner. It does **not** implement MCP OAuth discovery/authorization, does not provision an app in ChatGPT, and does not work as an automatically refreshing direct Dot connection. A direct cloud integration needs supported workspace capabilities, a properly scoped OAuth authorization server, and a separate staging validation. Keep all flags off in production pending review.
+
+
+## One-time HomeLab enrollment (staging only)
+
+The ordinary 15-minute token is attached to the browser session. The optional
+HomeLab token instead remains valid for 90 days, even after a normal browser
+logout, and only permits identity and exact contact/service lookups. It never
+permits draft writes, even when ordinary draft credentials are enabled.
+
+In an isolated staging deployment, set `LTP_MCP_HOMELAB_ENABLED=1` alongside
+the existing explicit MCP opt-in and admin allowlist. Generate a **separate**
+Fernet key for `LTP_MCP_HOMELAB_KEY` using the deployment secret manager;
+never store the value in Git or in a client. Use the canonical staging HTTPS
+origin for `LTP_MCP_APP_ORIGIN`, not a production origin. Sign in with Google
+as an approved administrator and use **Generate a 90-day read-only HomeLab
+token** at `/mcp/connect`. Its audience is that app origin's `/mcp` route.
+Each use rechecks the same local account's email, admin role, and allowlist.
+No Google login token, Gmail grant, password, or cookie is copied.
+
+Store only this separate MCP bearer in a dedicated Kubernetes Secret in the
+private HomeLab MCPProxy namespace, using the cluster's existing private
+secret workflow. Configure only the staging upstream and inject its
+Authorization header through a secret-backed reference. Do not put bearer
+values in MCPProxy ConfigMaps, Git, chat, shell history, or logs, or reuse the
+Google Workspace OAuth credential store. Keep MCPProxy mesh-only. Verify from
+an approved HomeLab client with MCP initialize, tools/list and ltp_identity;
+check that no draft-write tool appears. This does not set up a native Dot
+plugin or an OAuth provider.
+
+Record the returned non-secret grant ID in restricted operator records. To
+revoke only that grant, append its ID to the comma-separated
+`LTP_MCP_HOMELAB_REVOKED_IDS` setting and roll all app replicas so they all
+enforce it. Rotate the HomeLab signing key or disable the HomeLab flag to
+invalidate all HomeLab credentials. Rotate at or before expiry, and revoke
+the old grant once the replacement is verified. No background Google login
+is needed during the credential lifetime.
