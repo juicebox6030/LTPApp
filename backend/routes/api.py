@@ -681,6 +681,7 @@ def _crud_routes(router, path, model_cls, has_activity: bool):
     router.add_api_route(f"/{path}",             create,  methods=["POST"])
     router.add_api_route(f"/{path}/{{item_id}}", update,  methods=["PUT"])
     router.add_api_route(f"/{path}/{{item_id}}", remove,  methods=["DELETE"])
+    return create
 
 
 # ── Router (session-gated) ────────────────────────────────────────────────
@@ -695,7 +696,7 @@ _crud_routes(router, "companies",   models.Company,   has_activity=False)
 _crud_routes(router, "contacts",    models.Contact,   has_activity=False)
 _crud_routes(router, "projects",    models.Project,   has_activity=True)   # scheduleActivity
 _crud_routes(router, "quotes",      models.Quote,     has_activity=True)
-_crud_routes(router, "invoices",    models.Invoice,   has_activity=True)
+create_invoice = _crud_routes(router, "invoices", models.Invoice, has_activity=True)
 _crud_routes(router, "equipment",   models.Equipment, has_activity=False)
 _crud_routes(router, "products",    models.Product,   has_activity=False)
 _crud_routes(router, "services",    models.Service,   has_activity=False)
