@@ -8,9 +8,9 @@ from uuid import UUID
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend import models
@@ -39,6 +39,19 @@ def permitted(user, allowed):
     return user.role == "admin" and user.email.lower() in allowed
 
 
+@router.get("/mcp/connect")
+async def connect(user: models.User = Depends(require_session)):
+    _, allowed = config()
+    if not permitted(user, allowed):
+        raise HTTPException(403)
+    return HTMLResponse(
+        '<!doctype html><title>LTP MCP</title><h1>Connect a local LTP MCP client</h1>'
+        '<p>Only enter this short-lived token into your trusted MCP client. Do not paste it into chat.</p>'
+        '<form method="post" action="/api/mcp/token"><button type="submit">Generate a 15-minute token</button></form>',
+        headers=NO_STORE,
+    )
+
+
 @router.post("/api/mcp/token")
 async def mint(request: Request, user: models.User = Depends(require_session)):
     key, allowed = config()
@@ -49,7 +62,8 @@ async def mint(request: Request, user: models.User = Depends(require_session)):
     if not expected or origin != expected:
         raise HTTPException(403, "Use the configured LTP app origin")
     cookie = request.cookies[SESSION_COOKIE_NAME]
-    value = key.encrypt(json.dumps({"purpose":"ltp-mcp-v1","sid":hash_session_token(cookie)}).encode()).decode()
+    value = key.encrypt(json.dumps({"purpose":"ltp-mcp-v1","sid":hash_session_token(cookie),
+                                    "draft":os.getenv("LTP_MCP_DRAFT_WRITES") == "1"}).encode()).decode()
     return JSONResponse({"token":value,"expires_in":TTL}, headers=NO_STORE)
 
 
@@ -83,7 +97,7 @@ async def actor(request, db):
         raise deny
     if not permitted(user, allowed):
         raise HTTPException(403)
-    return user
+    return user, claims.get("draft") is True
 
 
 class Line(BaseModel):
@@ -151,7 +165,7 @@ def rpc(mid, result=None, error=None):
 
 @router.post("/mcp")
 async def dispatch(request: Request, db: AsyncSession = Depends(get_db)):
-    user = await actor(request, db)
+    user, can_draft = await actor(request, db)
     actual = request.headers.get("origin")
     if actual and actual != os.getenv("LTP_MCP_APP_ORIGIN"):
         raise HTTPException(403, "Untrusted Origin")
@@ -180,7 +194,13 @@ async def dispatch(request: Request, db: AsyncSession = Depends(get_db)):
         tools=[{"name":"ltp_identity","description":"Verify LTP account identity",
                 "inputSchema":{"type":"object","additionalProperties":False},
                 "annotations":{"readOnlyHint":True}}]
-        if os.getenv("LTP_MCP_DRAFT_WRITES") == "1":
+        tools.extend([{"name":"ltp_find_contact","description":"Find a contact by exact email",
+            "inputSchema":{"type":"object","properties":{"email":{"type":"string"}},"required":["email"],"additionalProperties":False},
+            "annotations":{"readOnlyHint":True}},
+            {"name":"ltp_find_labor_service","description":"Find a labor service by exact role code",
+            "inputSchema":{"type":"object","properties":{"role":{"type":"string"}},"required":["role"],"additionalProperties":False},
+            "annotations":{"readOnlyHint":True}}])
+        if can_draft and os.getenv("LTP_MCP_DRAFT_WRITES") == "1":
             tools.append({"name":"ltp_save_labor_invoice_draft","description":
                 "Save an unsent labor-only LTP invoice draft; never emails or syncs.",
                 "inputSchema":Draft.model_json_schema(),"annotations":
@@ -192,7 +212,21 @@ async def dispatch(request: Request, db: AsyncSession = Depends(get_db)):
             args = params.get("arguments",{})
             if name == "ltp_identity" and args == {}:
                 return rpc(mid,completion({"user_id":user.id,"email":user.email}))
-            if name == "ltp_save_labor_invoice_draft":
+            if isinstance(args,dict) and name == "ltp_find_contact" and set(args) == {"email"}:
+                v = args["email"]
+                if not isinstance(v,str) or len(v) > 254 or "@" not in v:
+                    raise ValueError("Provide an exact email")
+                rows = (await db.execute(select(models.Contact).where(
+                    func.lower(models.Contact.email) == v.lower().strip()).limit(5))).scalars().all()
+                return rpc(mid,completion([{"id":r.id,"first_name":r.first_name,"last_name":r.last_name} for r in rows]))
+            if isinstance(args,dict) and name == "ltp_find_labor_service" and set(args) == {"role"}:
+                v = args["role"]
+                if not isinstance(v,str) or not v.strip() or len(v) > 20:
+                    raise ValueError("Provide an exact role code")
+                rows = (await db.execute(select(models.Service).where(
+                    func.lower(models.Service.role) == v.lower().strip()).limit(5))).scalars().all()
+                return rpc(mid,completion([{"id":r.id,"role":r.role,"description":r.description} for r in rows]))
+            if name == "ltp_save_labor_invoice_draft" and can_draft:
                 return rpc(mid,completion(await save_draft(Draft.model_validate(args),db,user)))
         except ValidationError:
             return rpc(mid,completion(error="Invalid tool arguments"))
